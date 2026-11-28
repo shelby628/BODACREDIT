@@ -3,23 +3,25 @@ BodaCredit — FastAPI Backend
 Run with: uvicorn main:app --reload --port 8000
 """
 
+import logging
 import os
+import uuid
 import warnings
 from datetime import datetime, timedelta
 from typing import Optional
-from fastapi.responses import JSONResponse
-from fastapi import Response, Request, Cookie
 
-
-import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from jose import JWTError, jwt
 import bcrypt
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordRequestForm
+from jose import JWTError, jwt
 from pydantic import BaseModel, Field
-from database import SessionLocal, Rider, Application
 from sqlalchemy.orm import Session
+
+from database import Application, Rider, SessionLocal
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("bodacredit")
 
 warnings.filterwarnings("ignore")
 
@@ -38,16 +40,25 @@ from pipeline.mpesa_parser import parse_statement
 # ─────────────────────────────────────────────
 # ENVIRONMENT CONFIG
 # ─────────────────────────────────────────────
-# In production these come from Railway environment variables.
+# In production these come from Render environment variables.
 # Locally they fall back to safe defaults for development.
 
-SECRET_KEY   = os.getenv("SECRET_KEY", "dev-secret-change-this-in-production")
-ALGORITHM    = "HS256"
+ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 8   # 8-hour sessions — one working day
 
-# Allowed frontend origin. Set FRONTEND_URL in Railway env vars to your Vercel URL.
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 IS_PROD = os.getenv("ENV", "dev") == "prod"
+
+# IS_PROD must be defined before this check
+SECRET_KEY = os.getenv("SECRET_KEY")
+if not SECRET_KEY:
+    if IS_PROD:
+        raise RuntimeError("SECRET_KEY must be set in production")
+    SECRET_KEY = "dev-only-secret"
+
+COOKIE_NAME = "bodacredit_token"
+COOKIE_SAMESITE = "none" if IS_PROD else "lax"
+
 
 # ─────────────────────────────────────────────
 # APP SETUP
@@ -62,34 +73,27 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://creditscorebodaboda.vercel.app", "http://localhost:5173"],
-    allow_credentials=True,  # ← MUST be True for cookies
+    allow_credentials=True,  # MUST be True for cookies
     allow_methods=["*"],
     allow_headers=["*"],
 )
-@app.get("/health")
-def health_check():
-    return {"status": "ok"}
 
 
 # ─────────────────────────────────────────────
 # AUTH SETUP
 # ─────────────────────────────────────────────
+# The officer account is read from environment variables
+# (ADMIN_USERNAME, ADMIN_FULL_NAME, ADMIN_SACCO_ID, ADMIN_HASHED_PASSWORD).
+# sacco_id scopes what data the officer can see.
+# TODO: move users to a database table to support multiple officers.
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
-
-# ── Hardcoded users store ─────────────────────────────────────────────────
-# Each user has: username, hashed password, full name, sacco_id.
-# sacco_id scopes what data each officer can see.
-# To add a new SACCO officer:
-#   1. Run: python -c "import bcrypt; print(bcrypt.hashpw('their_password'.encode(), bcrypt.gensalt()))"
-#   2. Add the entry below.
-
+_admin_username = os.getenv("ADMIN_USERNAME", "admin")
 USERS_DB = {
-    "admin": {
-        "username":        "admin",
-        "full_name":       "Lawrence Ongaya",
-        "sacco_id":        "SACCO-001",
-        "hashed_password": "$2b$12$9iqEJEiohfK5hrtdYwBU/ulhzFMxDRoVSiugCv0r66uIhDSl.tm/e",
+    _admin_username: {
+        "username":        _admin_username,
+        "full_name":       os.getenv("ADMIN_FULL_NAME", ""),
+        "sacco_id":        os.getenv("ADMIN_SACCO_ID", ""),
+        "hashed_password": os.getenv("ADMIN_HASHED_PASSWORD", ""),
         "disabled":        False,
     },
 }
@@ -100,14 +104,21 @@ USERS_DB = {
 # ─────────────────────────────────────────────
 
 def verify_password(plain: str, hashed: str) -> bool:
-    return bcrypt.checkpw(plain.encode(), hashed.encode())
+    try:
+        return bcrypt.checkpw(plain.encode(), hashed.encode())
+    except ValueError:
+        return False
+
 
 def get_user(username: str) -> Optional[dict]:
     return USERS_DB.get(username)
 
+
 def authenticate_user(username: str, password: str) -> Optional[dict]:
     user = get_user(username)
     if not user:
+        return None
+    if not user["hashed_password"]:
         return None
     if not verify_password(password, user["hashed_password"]):
         return None
@@ -115,25 +126,26 @@ def authenticate_user(username: str, password: str) -> Optional[dict]:
         return None
     return user
 
+
 def create_access_token(data: dict) -> str:
     payload = data.copy()
     payload["exp"] = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
-# Replace your get_current_user function with this:
+
 async def get_current_user(request: Request) -> dict:
-    token = request.cookies.get("bodacredit_token")
-    
+    token = request.cookies.get(COOKIE_NAME)
+
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or expired session. Please log in again.",
     )
-    
+
     if not token:
         raise credentials_exception
-    
+
     try:
-        payload  = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         username = payload.get("sub")
         if not username:
             raise credentials_exception
@@ -160,6 +172,7 @@ LGB_WEIGHT   = model_config["lgb_weight"]
 
 print(f"✅ Models loaded — {len(FEATURE_COLS)} features")
 
+
 def get_db():
     db = SessionLocal()
     try:
@@ -173,36 +186,64 @@ def get_db():
 # ─────────────────────────────────────────────
 
 class ApplicationRequest(BaseModel):
-    rider_id:             str
-    rider_name:           str   = Field(min_length=2, max_length=60,
-                                        pattern=r"^[^\d]+$")
-    national_id:          str   = Field(pattern=r"^\d{7,8}$")
-    requested_amount:    float = Field(ge=1000, le=100000)
-    requested_term_days:  int   = Field(ge=30, le=180)
-    application_month:    Optional[int] = None
-    avg_daily_income:     float = Field(gt=0, le=10000)
-    rider_segment:        str
-    bike_ownership:       str
-    loan_purpose:         str
-    has_app:              Optional[int] = 0
-    is_sacco_member:      int
-    sacco_tenure_months:   int   = Field(ge=0, le=600)
+    rider_id:                str
+    rider_name:              str = Field(min_length=2, max_length=60, pattern=r"^[^\d]+$")
+    national_id:             str = Field(pattern=r"^\d{7,8}$")
+    requested_amount:        float = Field(ge=1000, le=100000)
+    requested_term_days:     int = Field(ge=30, le=180)
+    application_month:       Optional[int] = None
+    avg_daily_income:        float = Field(gt=0, le=10000)
+    rider_segment:           str
+    bike_ownership:          str
+    loan_purpose:            str
+    has_app:                 Optional[int] = 0
+    is_sacco_member:         int
+    sacco_tenure_months:     int = Field(ge=0, le=600)
     sacco_contribution_rate: float = Field(ge=0, le=1)
-    total_loans_taken:    int   = Field(ge=0, le=50)
-    on_time_repayment_rate: float = Field(ge=0, le=1)
-    ever_defaulted:        int   = Field(ge=0, le=1)
-    active_digital_loans: int   = Field(ge=0, le=10)
-    first_time_borrower:  int
+    total_loans_taken:       int = Field(ge=0, le=50)
+    on_time_repayment_rate:  float = Field(ge=0, le=1)
+    ever_defaulted:          int = Field(ge=0, le=1)
+    active_digital_loans:    int = Field(ge=0, le=10)
+    first_time_borrower:     int
+
 
 class StatementRequest(BaseModel):
-    raw_text: str    
+    raw_text: str
 
 
-class TokenResponse(BaseModel):
-    access_token: str
-    token_type:   str
-    officer_name: str
-    sacco_id:     str
+class SaveApplicationRequest(BaseModel):
+    # Required
+    national_id: str = Field(pattern=r"^\d{7,8}$")
+    rider_name:  str = Field(min_length=2, max_length=60)
+
+    # Rider profile
+    phone_number:            Optional[str] = Field(default=None, max_length=20)
+    rider_segment:           Optional[str] = None
+    bike_ownership:          Optional[str] = None
+    is_sacco_member:         int = Field(default=0, ge=0, le=1)
+    sacco_tenure_months:     int = Field(default=0, ge=0, le=600)
+    sacco_contribution_rate: float = Field(default=0, ge=0, le=1)
+    total_loans_taken:       int = Field(default=0, ge=0, le=50)
+    on_time_repayment_rate:  float = Field(default=0.75, ge=0, le=1)
+    ever_defaulted:          int = Field(default=0, ge=0, le=1)
+    active_digital_loans:    int = Field(default=0, ge=0, le=10)
+
+    # Application
+    requested_amount:    Optional[float] = Field(default=None, ge=0)
+    requested_term_days: Optional[int] = Field(default=None, ge=0)
+    avg_daily_income:    Optional[float] = Field(default=None, ge=0)
+    decision:            Optional[str] = None
+
+    # Scoring output (nested dicts from /score)
+    scoring:        dict = Field(default_factory=dict)
+    recommendation: dict = Field(default_factory=dict)
+
+    # Keep extra fields (fairness, validation, etc.) for the audit log
+    model_config = {"extra": "allow"}
+
+
+class OverrideRequest(BaseModel):
+    officer_decision: Optional[str] = None   # "APPROVED", "DECLINED" or null to revert
 
 
 # ─────────────────────────────────────────────
@@ -274,14 +315,14 @@ def run_full_pipeline(application: ApplicationRequest):
     )
 
     return {
-        "rider_id":    application.rider_id,
-        "rider_name":  application.rider_name,
-        "valid":       True,
-        "decision":    recommendation["decision"],
-        "scoring":     scoring,
+        "rider_id":       application.rider_id,
+        "rider_name":     application.rider_name,
+        "valid":          True,
+        "decision":       recommendation["decision"],
+        "scoring":        scoring,
         "recommendation": recommendation,
-        "fairness":    fairness,
-        "validation":  validation,
+        "fairness":       fairness,
+        "validation":     validation,
     }
 
 
@@ -324,25 +365,32 @@ def login(response: Response, form_data: OAuth2PasswordRequestForm = Depends()):
         "sacco_id": user["sacco_id"],
     })
 
-    # Set token as httpOnly cookie instead of returning it in body
-    
+    # Token goes in an httpOnly cookie, not in the response body
     response.set_cookie(
-        key="bodacredit_token",
+        key=COOKIE_NAME,
         value=token,
-        httponly=True,        # JS cannot read this
-        secure=IS_PROD,          # HTTPS only
-        samesite="none" if IS_PROD else "lax",     # CSRF protection
-        max_age=60 * 60 * 8,  # 8 hours
+        httponly=True,             # JS cannot read this
+        secure=IS_PROD,            # HTTPS only in production
+        samesite=COOKIE_SAMESITE,
+        max_age=60 * 60 * 8,       # 8 hours
     )
 
     return {
         "officer_name": user["full_name"],
         "sacco_id":     user["sacco_id"],
     }
-# logout endpoint that clears the cookie
+
+
 @app.post("/auth/logout")
 def logout(response: Response):
-    response.delete_cookie("bodacredit_token")
+    # Attributes must match the ones used in set_cookie, or the browser
+    # may not delete the cookie in production (cross-site cookies).
+    response.delete_cookie(
+        key=COOKIE_NAME,
+        httponly=True,
+        secure=IS_PROD,
+        samesite=COOKIE_SAMESITE,
+    )
     return {"message": "Logged out"}
 
 
@@ -365,11 +413,10 @@ def model_info(current_user: dict = Depends(get_current_user)):
 @app.post("/score")
 def score_application(
     application: ApplicationRequest,
-    current_user: dict = Depends(get_current_user),   # ← protected
+    current_user: dict = Depends(get_current_user),
 ):
     """Score a loan application.
-    Requires a valid Bearer token — unauthenticated requests return 401.
-    The current_user is available here if you want to attach sacco_id to the record.
+    Requires a valid login cookie — unauthenticated requests return 401.
     """
     try:
         result = run_full_pipeline(application)
@@ -379,11 +426,13 @@ def score_application(
         return result
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
+        logger.exception("Scoring pipeline failed")
         raise HTTPException(
             status_code=500,
-            detail=f"Scoring pipeline error: {str(e)}",
+            detail="Internal scoring error. Please try again.",
         )
+
 
 @app.post("/parse-statement")
 def parse_mpesa_statement(
@@ -393,37 +442,18 @@ def parse_mpesa_statement(
     """Parse a pasted M-Pesa statement into income/expense summary. Officers only."""
     try:
         return parse_statement(payload.raw_text)
-    except Exception as e:
+    except Exception:
+        logger.exception("Statement parsing failed")
         raise HTTPException(
             status_code=500,
-            detail=f"Statement parsing error: {str(e)}",
-        )    
-    """
-    Score a loan application.
-    Requires a valid Bearer token — unauthenticated requests return 401.
-    The current_user is available here if you want to attach sacco_id to the record.
-    """
-    try:
-        result = run_full_pipeline(application)
-        # Attach the scoring officer's SACCO so records are scoped correctly
-        result["scored_by"]  = current_user["username"]
-        result["sacco_id"]   = current_user["sacco_id"]
-        return result
-
-    except HTTPException:
-        raise
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Scoring pipeline error: {str(e)}",
+            detail="Could not parse the statement. Please check the pasted text and try again.",
         )
 
 
 @app.post("/validate")
 def validate_only(
     application: ApplicationRequest,
-    current_user: dict = Depends(get_current_user),   # ← protected
+    current_user: dict = Depends(get_current_user),
 ):
     """Validate inputs without scoring — officers only."""
     try:
@@ -438,65 +468,66 @@ def validate_only(
         validation = validate_rider_data(rider_features)
 
         return {
-            "rider_id":  application.rider_id,
-            "is_valid":  validation["is_valid"],
-            "errors":    validation["errors"],
-            "warnings":  validation["warnings"],
+            "rider_id": application.rider_id,
+            "is_valid": validation["is_valid"],
+            "errors":   validation["errors"],
+            "warnings": validation["warnings"],
         }
 
-    except Exception as e:
+    except Exception:
+        logger.exception("Validation failed")
         raise HTTPException(
             status_code=500,
-            detail=f"Validation error: {str(e)}",
+            detail="Internal validation error. Please try again.",
         )
+
 
 @app.post("/applications")
 def save_application(
-    payload: dict,
+    payload: SaveApplicationRequest,
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """Save a scored application and upsert the rider profile."""
-    nid = str(payload.get("national_id", "")).strip()
-    if not nid:
-        raise HTTPException(status_code=422, detail="national_id is required")
-
-    rec = payload.get("recommendation") or {}
-    scoring = payload.get("scoring") or {}
+    nid = payload.national_id
 
     rider = db.get(Rider, nid)
     if not rider:
-        rider = Rider(national_id=nid, full_name=payload.get("rider_name", ""))
+        rider = Rider(national_id=nid, full_name=payload.rider_name)
         db.add(rider)
-    rider.full_name               = payload.get("rider_name", rider.full_name)
-    rider.phone_number            = payload.get("phone_number")
-    rider.rider_segment           = payload.get("rider_segment")
-    rider.bike_ownership          = payload.get("bike_ownership")
-    rider.is_sacco_member         = payload.get("is_sacco_member", 0)
-    rider.sacco_tenure_months     = payload.get("sacco_tenure_months", 0)
-    rider.sacco_contribution_rate = payload.get("sacco_contribution_rate", 0)
-    rider.total_loans_taken       = payload.get("total_loans_taken", 0)
-    rider.on_time_repayment_rate  = payload.get("on_time_repayment_rate", 0.75)
-    rider.ever_defaulted          = payload.get("ever_defaulted", 0)
-    rider.active_digital_loans    = payload.get("active_digital_loans", 0)
+    rider.full_name               = payload.rider_name
+    rider.phone_number            = payload.phone_number
+    rider.rider_segment           = payload.rider_segment
+    rider.bike_ownership          = payload.bike_ownership
+    rider.is_sacco_member         = payload.is_sacco_member
+    rider.sacco_tenure_months     = payload.sacco_tenure_months
+    rider.sacco_contribution_rate = payload.sacco_contribution_rate
+    rider.total_loans_taken       = payload.total_loans_taken
+    rider.on_time_repayment_rate  = payload.on_time_repayment_rate
+    rider.ever_defaulted          = payload.ever_defaulted
+    rider.active_digital_loans    = payload.active_digital_loans
 
-    db.flush() 
+    db.flush()
+
+    rec = payload.recommendation
+    scoring = payload.scoring
+
     app_row = Application(
-        id=f"APP-{int(datetime.utcnow().timestamp() * 1000)}",
+        id=f"APP-{uuid.uuid4().hex[:12].upper()}",
         national_id=nid,
         sacco_id=current_user["sacco_id"],
         scored_by=current_user["username"],
-        rider_name=payload.get("rider_name"),
-        rider_segment=payload.get("rider_segment"),
-        requested_amount=payload.get("requested_amount"),
-        requested_term_days=payload.get("requested_term_days"),
-        avg_daily_income=payload.get("avg_daily_income"),
-        decision=payload.get("decision"),
+        rider_name=payload.rider_name,
+        rider_segment=payload.rider_segment,
+        requested_amount=payload.requested_amount,
+        requested_term_days=payload.requested_term_days,
+        avg_daily_income=payload.avg_daily_income,
+        decision=payload.decision,
         pd_score=scoring.get("pd_score"),
         recommended_amount=rec.get("recommended_amount"),
         recommended_term_days=rec.get("recommended_term_days"),
         daily_repayment=rec.get("daily_repayment"),
-        result_json=payload,
+        result_json=payload.model_dump(),
     )
     db.add(app_row)
     db.commit()
@@ -525,10 +556,6 @@ def list_applications(
         }
         for r in rows
     ]
-
-
-class OverrideRequest(BaseModel):
-    officer_decision: Optional[str] = None   # "APPROVED", "DECLINED" or null to revert
 
 
 @app.patch("/applications/{app_id}")
@@ -575,6 +602,7 @@ def get_rider(
         "active_digital_loans": rider.active_digital_loans,
         "loan_count": count,
     }
+
 
 @app.get("/me")
 def get_me(current_user: dict = Depends(get_current_user)):
